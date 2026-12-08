@@ -147,7 +147,8 @@ const LAYOUT = {
 /** 状态面板字段。 */
 const STATUS_FIELDS = [
     { key: 'auto', label: 'auto' },
-    { key: 'phase', label: '阶段' },
+    { key: 'down', label: '降档' },
+    { key: 'up', label: '升档' },
     { key: 'tier', label: '档位' },
     { key: 'scale', label: 'scale' },
     { key: 'fps', label: 'fps 目标' },
@@ -203,7 +204,7 @@ interface ControlSpec {
  * - 引擎自动状态机（thermal-auto）：enable → setAutoMode(true) → 阶梯 → 回调 → FSR；
  * - 阶梯按「先锁帧、再降分辨率」构建：帧率地板 / 分辨率地板一改就重建；
  * - 参数页只放运行时可改项（minScale / minFrameRate / 采样窗口不可改）；
- * - 面板的"阶段"由事件 + 策略参数推算（引擎没暴露状态机），带 ⓘ。
+ * - 面板的"降档 / 升档"两行由事件 + 策略参数推算（引擎没暴露状态机），分开显示避免互相覆盖。
  */
 @ccclass('ThermalAuto')
 export class ThermalAuto extends Component {
@@ -243,13 +244,15 @@ export class ThermalAuto extends Component {
     /** 可运行时修改的策略参数（与参数页/事件推算共用） */
     private _policy = {
         triggerPercent: 10,
-        cooldownSeconds: 10,
+        // 测试场景默认冷却 0：探针计时从降档那一刻起算，冷却会吃掉一部分探测间隔。
+        // 设为 0，测试里"探测间隔设多少，静默就是多少"；要专门测冷却时在参数页调到 10~30s。
+        cooldownSeconds: 0,
         spikeCapFactor: 3,
         enableAutoUpgrade: true,
-        probeIntervalSeconds: 60,
+        probeIntervalSeconds: 30,
         recoveryProbeSeconds: 15,
         recoveryBackoffSeconds: 60,
-        recoveryBackoffMaxSeconds: 600,
+        recoveryBackoffMaxSeconds: 120,
         windowSeconds: 20,
     };
 
@@ -261,10 +264,14 @@ export class ThermalAuto extends Component {
     private _now = 0;
     private _warmupUntil = 0;
     private _observeUntil = 0;
+    /** 本轮观察窗内是否已经发生过降档（失败）；成功结算后才允许清零失败计数 */
+    private _observeFailed = false;
     private _cooldownUntil = 0;
     private _backoffUntil = 0;
     private _lastDecisionAt = -20;
     private _lastDownAt = -1e9;
+    /** 最近一次"仍超预算"的时刻：地板处引擎会用它重置探针排期，UI 估算下一次试探也要用它 */
+    private _lastOverBudgetAt = -1e9;
     private _failCount = 0;
 
     /** 实测帧时间 / fps */
@@ -387,10 +394,16 @@ export class ThermalAuto extends Component {
     private _onThermalAction(event: ThermalActionEvent): void {
         this._lastDecisionAt = this._now;
         if (event.direction === 'UP') {
+            // 上一轮观察窗正常结束（期间没有降档）才算这次试探成功，清零失败计数；
+            // 不能每次 UP 都清零，否则退避永远是 60s，看起来没有指数退避。
+            if (this._now >= this._observeUntil && !this._observeFailed) {
+                this._failCount = 0;
+            }
             this._observeUntil = this._now + this._policy.recoveryProbeSeconds;
-            this._failCount = 0;
+            this._observeFailed = false;
         } else {
             if (this._now < this._observeUntil) {
+                this._observeFailed = true;
                 this._failCount++;
                 const backoff = Math.min(
                     this._policy.recoveryBackoffSeconds * Math.pow(2, this._failCount - 1),
@@ -892,7 +905,7 @@ export class ThermalAuto extends Component {
             },
         });
         this._createSlider(this._tabs[0], tab1Rows - P.rowStep * 2, {
-            title: '冷却时间', min: 0, max: 60, step: 1, value: this._policy.cooldownSeconds, defaultValue: 10, unit: ' s',
+            title: '冷却时间', min: 0, max: 60, step: 1, value: this._policy.cooldownSeconds, defaultValue: 0, unit: ' s',
             onChange: (v): void => {
                 this._policy.cooldownSeconds = v;
                 this._setPolicy({ cooldownSeconds: v }, `cooldownSeconds = ${v}`);
@@ -900,10 +913,7 @@ export class ThermalAuto extends Component {
         });
         this._createSlider(this._tabs[0], tab1Rows - P.rowStep * 3, {
             title: '单帧钳制', min: 1, max: 10, step: 1, value: this._policy.spikeCapFactor, defaultValue: 3, unit: ' x',
-            onChange: (v): void => {
-                this._policy.spikeCapFactor = v;
-                this._setPolicy({ spikeCapFactor: v }, `spikeCapFactor = ${v}`);
-            },
+            disabled: true, warn: true, note: '需重启场景',
         });
         this._createSlider(this._tabs[0], tab1Rows - P.rowStep * 4, {
             title: '采样窗口', min: 5, max: 60, step: 5, value: 20, defaultValue: 20, unit: ' s',
@@ -922,7 +932,7 @@ export class ThermalAuto extends Component {
             },
         });
         this._createSlider(this._tabs[1], tab2Rows - P.rowStep, {
-            title: '探测间隔', min: 5, max: 600, step: 5, value: this._policy.probeIntervalSeconds, defaultValue: 60, unit: ' s',
+            title: '探测间隔', min: 5, max: 600, step: 5, value: this._policy.probeIntervalSeconds, defaultValue: 30, unit: ' s',
             onChange: (v): void => {
                 this._policy.probeIntervalSeconds = v;
                 this._setPolicy({ probeIntervalSeconds: v }, `probeIntervalSeconds = ${v}`);
@@ -943,7 +953,7 @@ export class ThermalAuto extends Component {
             },
         });
         this._createSlider(this._tabs[1], tab2Rows - P.rowStep * 4, {
-            title: '退避上限', min: 60, max: 3600, step: 30, value: this._policy.recoveryBackoffMaxSeconds, defaultValue: 600, unit: ' s',
+            title: '退避上限', min: 60, max: 3600, step: 30, value: this._policy.recoveryBackoffMaxSeconds, defaultValue: 120, unit: ' s',
             onChange: (v): void => {
                 this._policy.recoveryBackoffMaxSeconds = v;
                 this._setPolicy({ recoveryBackoffMaxSeconds: v }, `recoveryBackoffMaxSeconds = ${v}`);
@@ -1044,6 +1054,15 @@ export class ThermalAuto extends Component {
             return;
         }
         this._resetDefaults();
+        // 计时器一起复位，避免还原后还显示上一轮的退避/观察窗。
+        this._lastDownAt = -1e9;
+        this._lastOverBudgetAt = -1e9;
+        this._failCount = 0;
+        this._observeUntil = 0;
+        this._observeFailed = false;
+        this._backoffUntil = 0;
+        this._cooldownUntil = 0;
+        this._lastDecisionAt = -20;
         thermal.restore();
         // restore 会把 FSR 还原到 enable 前的状态，这里再按默认打开。
         thermal.setFsrEnabled(true);
@@ -1059,12 +1078,12 @@ export class ThermalAuto extends Component {
         }
         const D = {
             triggerPercent: 10,
-            cooldownSeconds: 10,
+            cooldownSeconds: 0,
             spikeCapFactor: 3,
-            probeIntervalSeconds: 60,
+            probeIntervalSeconds: 30,
             recoveryProbeSeconds: 15,
             recoveryBackoffSeconds: 60,
-            recoveryBackoffMaxSeconds: 600,
+            recoveryBackoffMaxSeconds: 120,
             enableAutoUpgrade: true,
         };
         // 先改回默认值：参数页重建时滑杆/分段的初始值从这里读。
@@ -1335,16 +1354,26 @@ export class ThermalAuto extends Component {
         const tier = Math.max(0, thermal.getTier());
 
         this._setField('auto', mode);
-        const phase = this._describePhase();
-        const phaseLabel = this._statusValues.phase;
-        if (phaseLabel) {
-            phaseLabel.enableWrapText = false;
-            phaseLabel.overflow = Label.Overflow.SHRINK;
+        // 降档 / 升档分开显示：退避期里仍可能发生降档，合在一个"阶段"里必然互相打架。
+        // 超预算的每一拍，引擎都会把"下一次试探"推到 probeInterval 之后（哪怕在地板降不动），
+        // 所以 UI 也要记住最近一次超预算时刻，否则会拿很旧的 DOWN 算出"≤1s"。
+        if (this._isOverBudget()) {
+            this._lastOverBudgetAt = this._now;
         }
-        const phaseColor = phase.side === 'up'
+        const down = this._describeDownPhase();
+        const up = this._describeUpPhase();
+        const colorOf = (side: 'down' | 'up' | 'idle'): Color => (side === 'up'
             ? LAYOUT.status.upColor
-            : (phase.side === 'down' ? LAYOUT.status.warnColor : LAYOUT.status.textColor);
-        this._setField('phase', `${phase.text} ⓘ`, false, phaseColor);
+            : (side === 'down' ? LAYOUT.status.warnColor : LAYOUT.status.textColor));
+        for (const key of ['down', 'up']) {
+            const label = this._statusValues[key];
+            if (label) {
+                label.enableWrapText = false;
+                label.overflow = Label.Overflow.SHRINK;
+            }
+        }
+        this._setField('down', down.text, false, colorOf(down.side));
+        this._setField('up', up.text, false, colorOf(up.side));
         this._setField('tier', `${tier} / ${maxTier}`);
         this._setField('scale', thermal.getShadingScale().toFixed(2));
         const targetFps = Number(game.frameRate) || 1;
@@ -1364,54 +1393,77 @@ export class ThermalAuto extends Component {
 
     }
 
-    /** 引擎没暴露状态机，这里用事件 + 策略参数推算，面板加 ⓘ。 */
-    private _describePhase(): { text: string; side: 'down' | 'up' | 'idle' } {
+    /**
+     * 降档侧状态：预热 / 冷却 / 采样 / 地板。
+     * 和升档侧分开显示：退避期里仍可能发生降档，合成一个"阶段"必然互相覆盖。
+     */
+    private _describeDownPhase(): { text: string; side: 'down' | 'idle' } {
         const now = this._now;
         const left = (until: number): number => Math.max(1, Math.ceil(until - now));
-        // 1. 预热
         if (now < this._warmupUntil) {
             return { text: `预热 ${left(this._warmupUntil)}s`, side: 'idle' };
         }
-        // 2. 升档失败退避（必须排在观察窗前面：失败时两者会同时成立）
-        if (now < this._backoffUntil) {
-            return { text: `升档失败 · 退避 ${left(this._backoffUntil)}s`, side: 'up' };
-        }
-        // 3. 升档后的观察窗
-        if (now < this._observeUntil) {
-            return { text: `升档 · 观察窗 ${left(this._observeUntil)}s`, side: 'up' };
-        }
-        // 4. 降档后的冷却（排在已到地板前面）
         if (now < this._cooldownUntil) {
-            return { text: `降档后冷却 ${left(this._cooldownUntil)}s`, side: 'down' };
+            return { text: `冷却 ${left(this._cooldownUntil)}s`, side: 'down' };
         }
+        const ladder = thermal.getDowngradeLadder();
+        const tier = thermal.getTier();
+        if (ladder.length > 0 && tier >= ladder.length - 1) {
+            return { text: '已到地板', side: 'idle' };
+        }
+        const window = Math.max(1, this._policy.windowSeconds);
+        const elapsed = Math.max(0, now - this._lastDecisionAt);
+        const remain = Math.ceil(window - (elapsed % window));
+        if (this._isOverBudget()) {
+            return { text: `采样中 · 仍超预算 · 判定 ${remain}s`, side: 'down' };
+        }
+        return { text: `采样中 · 降档判定 ${remain}s`, side: 'idle' };
+    }
 
+    /**
+     * 升档侧状态：关闭 / 退避 / 观察窗 / 静默 / 等待。探针从 DOWN 那一刻起算，
+     * 本场景默认冷却 0，所以静默时长就是配置的探测间隔。
+     */
+    private _describeUpPhase(): { text: string; side: 'down' | 'up' | 'idle' } {
+        const now = this._now;
+        const left = (until: number): number => Math.max(1, Math.ceil(until - now));
+        if (!this._policy.enableAutoUpgrade) {
+            return { text: '自动升档关闭', side: 'idle' };
+        }
+        if (now < this._backoffUntil) {
+            return { text: `退避 ${left(this._backoffUntil)}s`, side: 'up' };
+        }
+        if (now < this._observeUntil) {
+            return { text: `观察窗 ${left(this._observeUntil)}s`, side: 'up' };
+        }
+        const probeInterval = this._policy.probeIntervalSeconds;
+        // 引擎的探针排期会被"超预算的每一拍"重置；地板处降不动时也一样。用
+        // max(最后一次真实降档, 最后一次超预算) 才能贴近引擎的真实排期。
+        const probeAt = Math.max(this._lastDownAt, this._lastOverBudgetAt) + probeInterval;
+        const hasDown = this._lastDownAt > -1e8;
+        if (!hasDown) {
+            return { text: '待降档后启动', side: 'idle' };
+        }
         const ladder = thermal.getDowngradeLadder();
         const tier = thermal.getTier();
         const atFloor = ladder.length > 0 && tier >= ladder.length - 1;
-        const autoUpgrade = this._policy.enableAutoUpgrade;
-        const probeAt = this._lastDownAt + this._policy.probeIntervalSeconds;
-        const hasDown = this._lastDownAt > -1e8;
+        if (this._isOverBudget()) {
+            // 仍超预算时引擎一直在走降档判定（地板处 stepDown 返回 false），探针不会被调度。
+            return atFloor
+                ? { text: '暂不试探（仍超预算）', side: 'down' }
+                : { text: '等待负载回落', side: 'idle' };
+        }
+        if (now < probeAt) {
+            return { text: `静默 ${left(probeAt)}s（共 ${probeInterval}s）`, side: 'up' };
+        }
+        return { text: '等待试探（≤1s）', side: 'up' };
+    }
 
-        // 5/6. 已到地板
-        if (atFloor) {
-            if (!autoUpgrade) {
-                return { text: '已到地板（自动升档关闭）', side: 'idle' };
-            }
-            if (hasDown) {
-                return { text: `已到地板 · 升档试探 ${left(probeAt)}s`, side: 'up' };
-            }
-            // 从未降过档却已在地板：没有试探可等，不要显示 1s 的假倒计时
-            return { text: '已到地板', side: 'idle' };
-        }
-        // 7. 降过档、自动升档开着、还没到试探时刻
-        if (autoUpgrade && hasDown && now < probeAt) {
-            return { text: `静默 → 升档试探 ${left(probeAt)}s`, side: 'up' };
-        }
-        // 8. 其余：等下一个降档判定窗口
-        const window = Math.max(1, this._policy.windowSeconds);
-        const elapsed = Math.max(0, now - this._lastDecisionAt);
-        const remain = window - (elapsed % window);
-        return { text: `采样中 · 降档判定 ${Math.ceil(remain)}s`, side: 'down' };
+    /** 当前 EMA 帧时间是否超过触发线（与"帧时间"行变红同一判据）。 */
+    private _isOverBudget(): boolean {
+        const target = Number(game.frameRate) || 60;
+        const budget = 1000 / Math.max(1, target);
+        return this._emaMs > 0 && this._emaMs > budget * (1 + this._policy.triggerPercent / 100);
     }
 
     private _setField(key: string, text: string, warn = false, color?: Color): void {
