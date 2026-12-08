@@ -1441,11 +1441,16 @@ export class ThermalAuto extends Component {
         // max(最后一次真实降档, 最后一次超预算) 才能贴近引擎的真实排期。
         const probeAt = Math.max(this._lastDownAt, this._lastOverBudgetAt) + probeInterval;
         const hasDown = this._lastDownAt > -1e8;
+        const ladder = thermal.getDowngradeLadder();
+        const tier = thermal.getTier();
+        // 已经回到 base（档 0）就没有"下一次试探"了；否则探针时间早过，
+        // 这里会一直落到最后的"等待试探（≤1s）"。
+        if (tier <= 0) {
+            return { text: '已在最高档', side: 'idle' };
+        }
         if (!hasDown) {
             return { text: '待降档后启动', side: 'idle' };
         }
-        const ladder = thermal.getDowngradeLadder();
-        const tier = thermal.getTier();
         const atFloor = ladder.length > 0 && tier >= ladder.length - 1;
         if (this._isOverBudget()) {
             // 仍超预算时引擎一直在走降档判定（地板处 stepDown 返回 false），探针不会被调度。
